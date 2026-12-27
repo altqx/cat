@@ -1,0 +1,746 @@
+#!/usr/bin/python3
+"""Hyprland Wayland bridge for Cat Cursor.
+
+Cat Cursor 2.0.0 supports Wayland via KDE Plasma 6 (KWin scripting + KGlobalSettings)
+and GNOME 45+. This bridge implements the minimal KWin Scripting & KGlobalSettings
+DBus contract for Hyprland so Cat Cursor can:
+  - track global pointer position across all monitors at 120Hz (pixel-aligned 1:1)
+  - hide/restore the real system cursor via Hyprland's cursor:invisible
+  - yield to top/overlay layer surfaces (notifications, bar, launcher, OSD) & fullscreen
+  - react to global mouse clicks, drag/grab, scroll wheel, and system volume changes
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import signal
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import gi
+
+gi.require_version("Gio", "2.0")
+gi.require_version("GLib", "2.0")
+from gi.repository import Gio, GLib
+
+try:
+    gi.require_version("GLibUnix", "2.0")
+    from gi.repository import GLibUnix
+
+    def _add_unix_signal(sig: int, cb) -> None:
+        GLibUnix.signal_add(GLib.PRIORITY_HIGH, sig, cb)
+except Exception:
+    def _add_unix_signal(sig: int, cb) -> None:
+        GLib.unix_signal_add(GLib.PRIORITY_HIGH, sig, cb)
+
+
+HOME = Path.home()
+APP_BUS = "com.catcursor.linux"
+KWIN_BUS = "org.kde.KWin"
+KWIN_PATH = "/Scripting"
+KWIN_IFACE = "org.kde.kwin.Scripting"
+BLANK_THEME = "cat-cursor-blank"
+LAUNCHER_BIN = str(HOME / ".local/bin/cat-cursor")
+NATIVE_BIN = str(HOME / ".local/lib/cat-cursor/cat-cursor")
+INPUT_SHIM = str(HOME / ".local/lib/cat-cursor/libcat-hypr-input.so")
+APPIMAGE = str(HOME / "Applications/CatCursor.AppImage")
+OMARCHY_CURSOR_THEME_FILE = HOME / ".local/state/omarchy/current/cursors.theme"
+RUNTIME_DIR = os.environ.get("XDG_RUNTIME_DIR") or "/tmp"
+INPUT_STATE_FILE = os.path.join(RUNTIME_DIR, "cat-cursor-input.state")
+EV_SOCK_PATH = os.path.join(RUNTIME_DIR, "cat-cursor-ev.sock")
+
+KWIN_XML = """
+<node>
+  <interface name="org.kde.kwin.Scripting">
+    <method name="isScriptLoaded">
+      <arg type="s" name="pluginName" direction="in"/>
+      <arg type="b" name="loaded" direction="out"/>
+    </method>
+    <method name="loadScript">
+      <arg type="s" name="filePath" direction="in"/>
+      <arg type="s" name="pluginName" direction="in"/>
+      <arg type="i" name="id" direction="out"/>
+    </method>
+    <method name="unloadScript">
+      <arg type="s" name="pluginName" direction="in"/>
+      <arg type="b" name="unloaded" direction="out"/>
+    </method>
+    <method name="start"/>
+  </interface>
+</node>
+"""
+
+
+def get_cat_binary() -> str:
+    if os.path.isfile(NATIVE_BIN) and os.access(NATIVE_BIN, os.X_OK):
+        return NATIVE_BIN
+    return APPIMAGE
+
+
+def hypr_socket_path() -> str | None:
+    sig = os.environ.get("HYPRLAND_INSTANCE_SIGNATURE")
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if not sig or not runtime:
+        return None
+    p = os.path.join(runtime, "hypr", sig, ".socket.sock")
+    return p if os.path.exists(p) else None
+
+
+def hypr_ipc(cmd: str) -> str:
+    path = hypr_socket_path()
+    if not path:
+        return ""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(0.25)
+            s.connect(path)
+            s.sendall(cmd.encode("utf-8"))
+            chunks = []
+            while True:
+                data = s.recv(65536)
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks).decode("utf-8", errors="replace")
+    except OSError:
+        return ""
+
+
+def get_x11_screen_size() -> tuple[int, int] | None:
+    if not os.environ.get("DISPLAY") or not shutil.which("xrandr"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["xrandr", "--query"], stderr=subprocess.DEVNULL, text=True, timeout=1.0
+        )
+        m = re.search(r"current\s+(\d+)\s*x\s*(\d+)", out)
+        if m:
+            return int(m.group(1)), int(m.group(2))
+    except Exception:
+        pass
+    return None
+
+
+def get_real_cursor_theme() -> str:
+    try:
+        if OMARCHY_CURSOR_THEME_FILE.is_file():
+            val = OMARCHY_CURSOR_THEME_FILE.read_text(errors="replace").strip()
+            if val and val != BLANK_THEME:
+                return val
+    except OSError:
+        pass
+    for key in ("HYPRCURSOR_THEME", "XCURSOR_THEME"):
+        val = os.environ.get(key, "").strip()
+        if val and val != BLANK_THEME:
+            return val
+    return "Adwaita"
+
+
+def set_cursor_hidden(hidden: bool) -> None:
+    val = "true" if hidden else "false"
+    hypr_ipc(f"eval hl.config({{ cursor = {{ invisible = {val} }} }})")
+
+
+def read_kde_cursor_theme() -> str:
+    if not shutil.which("kreadconfig6"):
+        return ""
+    res = subprocess.run(
+        [
+            "kreadconfig6",
+            "--file",
+            "kcminputrc",
+            "--group",
+            "Mouse",
+            "--key",
+            "cursorTheme",
+        ],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.DEVNULL,
+        text=True,
+        check=False,
+    )
+    return res.stdout.strip()
+
+
+def write_kde_cursor_theme(theme: str) -> None:
+    if not shutil.which("kwriteconfig6"):
+        return
+    subprocess.run(
+        [
+            "kwriteconfig6",
+            "--file",
+            "kcminputrc",
+            "--group",
+            "Mouse",
+            "--key",
+            "cursorTheme",
+            theme,
+        ],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL,
+        check=False,
+    )
+
+
+def get_default_sink_volume() -> tuple[float, bool] | None:
+    if not shutil.which("wpctl"):
+        return None
+    try:
+        out = subprocess.check_output(
+            ["wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"],
+            stderr=subprocess.DEVNULL,
+            text=True,
+            timeout=1.0,
+        )
+        m = re.search(r"Volume:\s*([0-9.]+)", out)
+        if not m:
+            return None
+        return float(m.group(1)), ("[MUTED]" in out)
+    except Exception:
+        return None
+
+
+class HyprCatBridge:
+    def __init__(self, app_args: list[str]) -> None:
+        self.app_args = app_args
+        self.loop = GLib.MainLoop()
+        self.bus = Gio.bus_get_sync(Gio.BusType.SESSION, None)
+        self.scripts: dict[str, int] = {}
+        self.next_id = 1
+        self.tracking = False
+        self.last_sent = ""
+        self.last_send_ts = 0.0
+        self.last_mon_ts = 0.0
+        self.last_win_ts = 0.0
+        self.last_layer_ts = 0.0
+        self.last_align_ts = 0.0
+        self.monitors: list[tuple[int, int, int, int]] = [(0, 0, 1920, 1080)]
+        self.vbounds: tuple[int, int, int, int] = (0, 0, 1920, 1080)
+        self.canvas_size: tuple[int, int] = (1920, 1080)
+        self.overlay_origin: tuple[int, int] = (0, 0)
+        self.fs_rect: tuple[int, int, int, int] | None = None
+        self.cover_rects: list[tuple[int, int, int, int]] = []
+        self.last_wheel_seq = -1
+        self.ev_sock = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.ev_sock.setblocking(False)
+        self.pactl_proc: subprocess.Popen | None = None
+        self.cursor_hidden = False
+        self.child: subprocess.Popen | None = None
+        self.reg_id = 0
+        self.name_owner_id = 0
+        self.sig_sub_id = 0
+        self.closing = False
+
+    def send_shim_event(self, payload_json: str) -> None:
+        try:
+            self.ev_sock.sendto(payload_json.encode("utf-8"), EV_SOCK_PATH)
+        except OSError:
+            pass
+
+    def start_volume_watcher(self) -> None:
+        if not shutil.which("pactl") or not shutil.which("wpctl"):
+            return
+
+        def worker() -> None:
+            last = get_default_sink_volume()
+            last_emit_ts = 0.0
+            try:
+                proc = subprocess.Popen(
+                    ["pactl", "subscribe"],
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    text=True,
+                )
+                self.pactl_proc = proc
+                assert proc.stdout is not None
+                for line in proc.stdout:
+                    if self.closing:
+                        break
+                    if "Event 'change' on sink" not in line:
+                        continue
+                    cur = get_default_sink_volume()
+                    if cur is None:
+                        continue
+                    if last is not None and cur != last:
+                        now = time.monotonic()
+                        if now - last_emit_ts >= 0.08:
+                            vol_now, muted_now = cur
+                            vol_prev, muted_prev = last
+                            if muted_now and not muted_prev:
+                                loud = 0
+                            elif not muted_now and muted_prev:
+                                loud = 1
+                            elif vol_now > vol_prev + 1e-4:
+                                loud = 1
+                            elif vol_now < vol_prev - 1e-4:
+                                loud = 0
+                            else:
+                                last = cur
+                                continue
+                            last_emit_ts = now
+                            self.send_shim_event(f'["vol",{loud}]')
+                    last = cur
+            except Exception:
+                pass
+
+        t = threading.Thread(target=worker, daemon=True)
+        t.start()
+
+    def read_hypr_input_state(self) -> int:
+        try:
+            with open(INPUT_STATE_FILE, "r", encoding="utf-8") as f:
+                parts = f.read().strip().split()
+            if len(parts) >= 4:
+                buttons = int(parts[0]) & 7
+                seq = int(parts[1])
+                dx = int(parts[2])
+                dy = int(parts[3])
+                if self.last_wheel_seq < 0:
+                    self.last_wheel_seq = seq
+                elif seq != self.last_wheel_seq:
+                    steps = min(max(seq - self.last_wheel_seq, 1), 4)
+                    self.last_wheel_seq = seq
+                    for _ in range(steps):
+                        self.send_shim_event(f'["wheel",{dx},{dy}]')
+                return buttons
+        except (OSError, ValueError):
+            pass
+        return 0
+
+    def is_app_running(self) -> bool:
+        try:
+            res = self.bus.call_sync(
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+                "NameHasOwner",
+                GLib.Variant("(s)", (APP_BUS,)),
+                GLib.VariantType("(b)"),
+                Gio.DBusCallFlags.NONE,
+                1000,
+                None,
+            )
+            return bool(res.unpack()[0])
+        except GLib.Error:
+            return False
+
+    def refresh_monitors(self) -> None:
+        raw = hypr_ipc("j/monitors")
+        if not raw:
+            return
+        try:
+            mons = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        rects: list[tuple[int, int, int, int]] = []
+        for m in mons:
+            if m.get("disabled"):
+                continue
+            x = int(m.get("x", 0))
+            y = int(m.get("y", 0))
+            w = float(m.get("width", 0))
+            h = float(m.get("height", 0))
+            scale = float(m.get("scale", 1.0)) or 1.0
+            transform = int(m.get("transform", 0))
+            if transform in (1, 3, 5, 7):
+                w, h = h, w
+            lw = int(round(w / scale))
+            lh = int(round(h / scale))
+            rects.append((x, y, lw, lh))
+        if rects:
+            self.monitors = rects
+            vx = min(r[0] for r in rects)
+            vy = min(r[1] for r in rects)
+            vx2 = max(r[0] + r[2] for r in rects)
+            vy2 = max(r[1] + r[3] for r in rects)
+            self.vbounds = (vx, vy, vx2 - vx, vy2 - vy)
+            x11 = get_x11_screen_size()
+            if x11 is not None:
+                self.canvas_size = x11
+            else:
+                self.canvas_size = (vx2 - vx, vy2 - vy)
+
+    def refresh_layers(self) -> None:
+        """Collect top (2) and overlay (3) layer surfaces (notifications, bar,
+        launcher, OSD, menus) that draw above the XWayland cat overlay."""
+        raw = hypr_ipc("j/layers")
+        if not raw:
+            return
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        rects: list[tuple[int, int, int, int]] = []
+        for mon_info in data.values():
+            levels = mon_info.get("levels") or {}
+            for lvl in ("2", "3"):
+                for layer in levels.get(lvl) or []:
+                    w = int(layer.get("w", 0))
+                    h = int(layer.get("h", 0))
+                    if w <= 2 or h <= 2:
+                        continue
+                    x = int(layer.get("x", 0))
+                    y = int(layer.get("y", 0))
+                    rects.append((x, y, w, h))
+        self.cover_rects = rects
+
+    def origin_for_point(self, x: int, y: int) -> tuple[int, int]:
+        sw, sh = self.canvas_size
+        vx, vy, _vw, _vh = self.vbounds
+        mon = None
+        for r in self.monitors:
+            if r[0] <= x < r[0] + r[2] and r[1] <= y < r[1] + r[3]:
+                mon = r
+                break
+        if mon is None:
+            return (vx, vy)
+        mx, my, mw, mh = mon
+        wx = vx
+        if mx < wx:
+            wx = mx
+        elif mx + mw > wx + sw:
+            wx = mx + mw - sw
+        wy = vy
+        if my < wy:
+            wy = my
+        elif my + mh > wy + sh:
+            wy = my + mh - sh
+        return (wx, wy)
+
+    def align_overlay_window(self, origin: tuple[int, int], force: bool = False) -> None:
+        tx, ty = origin
+        sw, sh = self.canvas_size
+        raw = hypr_ipc("j/clients")
+        if not raw:
+            return
+        try:
+            clients = json.loads(raw)
+        except json.JSONDecodeError:
+            return
+        for c in clients:
+            if c.get("class") != "Cat-cursor":
+                continue
+            if not c.get("floating"):
+                continue
+            addr = c.get("address")
+            if not addr:
+                continue
+            at = c.get("at") or [0, 0]
+            size = c.get("size") or [0, 0]
+            cx, cy = int(at[0]), int(at[1])
+            cw, ch = int(size[0]), int(size[1])
+            if cw < 800 and ch < 600:
+                continue
+            if not c.get("pinned"):
+                hypr_ipc(f'eval hl.dispatch(hl.dsp.window.pin({{ window = "address:{addr}" }}))')
+            if force or (cw, ch) != (sw, sh):
+                hypr_ipc(
+                    f'eval hl.dispatch(hl.dsp.window.resize({{ x = {sw}, y = {sh}, exact = true, window = "address:{addr}" }}))'
+                )
+                hypr_ipc(
+                    f'eval hl.dispatch(hl.dsp.window.move({{ x = {tx}, y = {ty}, exact = true, window = "address:{addr}" }}))'
+                )
+            elif (cx, cy) != (tx, ty):
+                hypr_ipc(
+                    f'eval hl.dispatch(hl.dsp.window.move({{ x = {tx}, y = {ty}, exact = true, window = "address:{addr}" }}))'
+                )
+            break
+
+    def refresh_fullscreen(self) -> None:
+        raw = hypr_ipc("j/activewindow")
+        if not raw or raw.strip() in ("", "{}"):
+            self.fs_rect = None
+            return
+        try:
+            win = json.loads(raw)
+        except json.JSONDecodeError:
+            self.fs_rect = None
+            return
+        fs = win.get("fullscreen", 0)
+        if fs in (2, 3) or fs is True:
+            at = win.get("at") or [0, 0]
+            size = win.get("size") or [0, 0]
+            self.fs_rect = (int(at[0]), int(at[1]), int(size[0]), int(size[1]))
+        else:
+            self.fs_rect = None
+
+    def get_cursor_pos(self) -> tuple[int, int] | None:
+        raw = hypr_ipc("cursorpos")
+        if not raw or "," not in raw:
+            return None
+        parts = raw.strip().split(",")
+        try:
+            return int(parts[0].strip()), int(parts[1].strip())
+        except ValueError:
+            return None
+
+    def on_kwin_method(
+        self,
+        connection,
+        sender,
+        object_path,
+        interface_name,
+        method_name,
+        parameters,
+        invocation,
+    ) -> None:
+        if method_name == "isScriptLoaded":
+            (name,) = parameters.unpack()
+            invocation.return_value(GLib.Variant("(b)", (name in self.scripts,)))
+        elif method_name == "unloadScript":
+            (name,) = parameters.unpack()
+            existed = name in self.scripts
+            self.scripts.pop(name, None)
+            if name == "cat-cursor":
+                self.tracking = False
+            invocation.return_value(GLib.Variant("(b)", (existed,)))
+        elif method_name == "loadScript":
+            _path, name = parameters.unpack()
+            sid = self.next_id
+            self.next_id += 1
+            self.scripts[name] = sid
+            if name == "cat-cursor":
+                self.tracking = True
+                self.last_sent = ""
+            invocation.return_value(GLib.Variant("(i)", (sid,)))
+        elif method_name == "start":
+            if "cat-cursor" in self.scripts:
+                self.tracking = True
+                self.last_sent = ""
+                GLib.idle_add(self._push_once)
+            invocation.return_value(None)
+        else:
+            invocation.return_dbus_error(
+                "org.freedesktop.DBus.Error.UnknownMethod",
+                f"Unknown method {method_name}",
+            )
+
+    def _push_once(self) -> bool:
+        self.tick()
+        return False
+
+    def sync_cursor_from_kde(self) -> None:
+        kde_theme = read_kde_cursor_theme()
+        want_hidden = kde_theme == BLANK_THEME
+        if want_hidden != self.cursor_hidden:
+            set_cursor_hidden(want_hidden)
+            self.cursor_hidden = want_hidden
+
+    def on_kglobal_signal(
+        self,
+        connection,
+        sender,
+        object_path,
+        interface_name,
+        signal_name,
+        parameters,
+    ) -> None:
+        try:
+            args = parameters.unpack()
+            if len(args) >= 1 and args[0] == 5:
+                self.sync_cursor_from_kde()
+        except Exception:
+            self.sync_cursor_from_kde()
+
+    def tick(self) -> bool:
+        if self.closing:
+            return False
+
+        if self.child is not None and self.child.poll() is not None:
+            self.shutdown()
+            return False
+
+        if not self.tracking:
+            return True
+
+        now = time.monotonic()
+        if now - self.last_mon_ts >= 2.0:
+            self.refresh_monitors()
+            self.last_mon_ts = now
+        if now - self.last_win_ts >= 0.15:
+            self.refresh_fullscreen()
+            self.last_win_ts = now
+        if now - self.last_layer_ts >= 0.10:
+            self.refresh_layers()
+            self.last_layer_ts = now
+
+        pos = self.get_cursor_pos()
+        if pos is None:
+            return True
+        x, y = pos
+
+        origin = self.origin_for_point(x, y)
+        if origin != self.overlay_origin:
+            self.overlay_origin = origin
+            self.align_overlay_window(origin, force=True)
+            self.last_align_ts = now
+        elif now - self.last_align_ts >= 0.5:
+            self.align_overlay_window(origin, force=False)
+            self.last_align_ts = now
+
+        wx, wy = self.overlay_origin
+        sw, sh = self.canvas_size
+        covered = 0
+        if self.fs_rect is not None:
+            fx, fy, fw, fh = self.fs_rect
+            if fx <= x < fx + fw and fy <= y < fy + fh:
+                covered = 1
+        if not covered:
+            for lx, ly, lw, lh in self.cover_rects:
+                if lx <= x < lx + lw and ly <= y < ly + lh:
+                    covered = 1
+                    break
+
+        buttons = self.read_hypr_input_state()
+
+        payload = f"{x} {y} {wx} {wy} {sw} {sh} {covered} {buttons} 0 1"
+        if payload != self.last_sent or (now - self.last_send_ts) >= 0.5:
+            self.last_sent = payload
+            self.last_send_ts = now
+            self.bus.call(
+                APP_BUS,
+                "/",
+                APP_BUS,
+                "At",
+                GLib.Variant("(s)", (payload,)),
+                None,
+                Gio.DBusCallFlags.NO_AUTO_START,
+                100,
+                None,
+                None,
+            )
+        return True
+
+    def launch_app(self) -> None:
+        real_theme = get_real_cursor_theme()
+        write_kde_cursor_theme(real_theme)
+        env = os.environ.copy()
+        env["XDG_CURRENT_DESKTOP"] = "KDE"
+        env["XDG_SESSION_DESKTOP"] = "KDE"
+        env["APPIMAGE"] = LAUNCHER_BIN
+        if os.path.isfile(INPUT_SHIM):
+            env["CAT_CURSOR_EV_SOCK"] = EV_SOCK_PATH
+            prev = env.get("LD_PRELOAD", "").strip()
+            env["LD_PRELOAD"] = f"{INPUT_SHIM}:{prev}" if prev else INPUT_SHIM
+        self.child = subprocess.Popen([get_cat_binary(), *self.app_args], env=env)
+
+    def restore_cursor(self) -> None:
+        set_cursor_hidden(False)
+        self.cursor_hidden = False
+        real_theme = get_real_cursor_theme()
+        write_kde_cursor_theme(real_theme)
+
+    def shutdown(self, *_args) -> None:
+        if self.closing:
+            return
+        self.closing = True
+        self.tracking = False
+        if self.pactl_proc is not None and self.pactl_proc.poll() is None:
+            try:
+                self.pactl_proc.terminate()
+            except Exception:
+                pass
+        if self.child is not None and self.child.poll() is None:
+            try:
+                self.child.terminate()
+                self.child.wait(timeout=3)
+            except Exception:
+                try:
+                    self.child.kill()
+                except Exception:
+                    pass
+        try:
+            self.ev_sock.close()
+        except Exception:
+            pass
+        try:
+            if os.path.exists(EV_SOCK_PATH):
+                os.unlink(EV_SOCK_PATH)
+        except OSError:
+            pass
+        self.restore_cursor()
+        if self.sig_sub_id:
+            self.bus.signal_unsubscribe(self.sig_sub_id)
+        if self.reg_id:
+            self.bus.unregister_object(self.reg_id)
+        if self.name_owner_id:
+            Gio.bus_unown_name(self.name_owner_id)
+        if self.loop.is_running():
+            self.loop.quit()
+
+    def run(self) -> int:
+        if self.is_app_running():
+            env = os.environ.copy()
+            env["XDG_CURRENT_DESKTOP"] = "KDE"
+            env["XDG_SESSION_DESKTOP"] = "KDE"
+            env["APPIMAGE"] = LAUNCHER_BIN
+            return subprocess.call([get_cat_binary(), *self.app_args], env=env)
+
+        node_info = Gio.DBusNodeInfo.new_for_xml(KWIN_XML)
+        self.reg_id = self.bus.register_object(
+            KWIN_PATH,
+            node_info.interfaces[0],
+            self.on_kwin_method,
+            None,
+            None,
+        )
+
+        self.sig_sub_id = self.bus.signal_subscribe(
+            None,
+            "org.kde.KGlobalSettings",
+            "notifyChange",
+            "/KGlobalSettings",
+            None,
+            Gio.DBusSignalFlags.NONE,
+            self.on_kglobal_signal,
+        )
+
+        launched = {"done": False}
+
+        def on_name_acquired(_conn, _name):
+            if not launched["done"]:
+                launched["done"] = True
+                self.refresh_monitors()
+                self.refresh_layers()
+                pos = self.get_cursor_pos()
+                if pos is not None:
+                    self.overlay_origin = self.origin_for_point(*pos)
+                else:
+                    self.overlay_origin = (self.vbounds[0], self.vbounds[1])
+                self.start_volume_watcher()
+                self.launch_app()
+
+        def on_name_lost(_conn, _name):
+            if not launched["done"]:
+                launched["done"] = True
+                self.launch_app()
+
+        self.name_owner_id = Gio.bus_own_name_on_connection(
+            self.bus,
+            KWIN_BUS,
+            Gio.BusNameOwnerFlags.NONE,
+            on_name_acquired,
+            on_name_lost,
+        )
+
+        _add_unix_signal(signal.SIGTERM, self.shutdown)
+        _add_unix_signal(signal.SIGINT, self.shutdown)
+        _add_unix_signal(signal.SIGHUP, self.shutdown)
+        GLib.timeout_add(8, self.tick)
+
+        try:
+            self.loop.run()
+        finally:
+            self.restore_cursor()
+        return 0
+
+
+if __name__ == "__main__":
+    sys.exit(HyprCatBridge(sys.argv[1:]).run())

@@ -1,0 +1,14 @@
+[Unit]
+Description=Cat Cursor (Hyprland Wayland bridge)
+PartOf=graphical-session.target
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/cat-cursor --hidden
+ExecStopPost=-/usr/bin/hyprctl eval 'hl.config({ cursor = { invisible = false } })'
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=graphical-session.target

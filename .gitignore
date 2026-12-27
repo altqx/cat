@@ -1,0 +1,6 @@
+*.so
+*.o
+*.AppImage
+__pycache__/
+*.pyc
+.DS_Store
