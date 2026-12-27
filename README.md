@@ -1,6 +1,8 @@
 # Cat Cursor on Hyprland (Omarchy)
 
-Wayland Hyprland bridge, input shim, window rules, and systemd user service to run [Cat Cursor 2.0.0](https://www.catcursor.space/) natively as a system cursor replacement on Hyprland / Omarchy.
+Wayland Hyprland bridge, input shim, window rules, and systemd user service to run **[Cat Cursor](https://www.catcursor.space/)** natively as a system cursor replacement on Hyprland / Omarchy.
+
+> **Requires Cat Cursor**: Download the official Linux AppImage from **https://www.catcursor.space/** before running `./install.sh`.
 
 ## Why this exists
 
@@ -23,7 +25,7 @@ This setup solves every gap on Hyprland:
 
 ## Install
 
-1. Download the official Linux AppImage (`Cat Cursor_2.0.0_amd64.AppImage`) from [catcursor.space](https://www.catcursor.space/).
+1. Download the official Linux AppImage (`Cat Cursor_2.0.0_amd64.AppImage`) from **https://www.catcursor.space/**.
 2. Run the installer with the path to the AppImage:
 
 ```bash
@@ -43,4 +45,4 @@ If you already copied the AppImage to `~/Applications/CatCursor.AppImage`, you c
 
 MIT — see [LICENSE](LICENSE).
 
-This repository is an unofficial Hyprland compatibility layer and does not include or redistribute the Cat Cursor application binary itself. Cat Cursor is © its respective authors at [catcursor.space](https://www.catcursor.space/).
+This repository is an unofficial Hyprland compatibility layer and does not include or redistribute the Cat Cursor application binary itself. Cat Cursor is © its respective authors at **https://www.catcursor.space/**.
