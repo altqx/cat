@@ -17,17 +17,10 @@ mkdir -p "$HOME/Applications" "$LIB_DIR" "$HOME/.local/bin" \
 if [[ -n "$APPIMAGE_SRC" ]]; then
   cp "$APPIMAGE_SRC" "$APPIMAGE_DEST"
 elif [[ ! -f "$APPIMAGE_DEST" ]]; then
-  if command -v gh >/dev/null 2>&1; then
-    echo "Downloading CatCursor.AppImage from altqx/cat v2.0.0 release..."
-    gh release download v2.0.0 -R altqx/cat -p 'Cat*AppImage' -D "$HOME/Applications"
-    downloaded="$(find "$HOME/Applications" -maxdepth 1 -name 'Cat*AppImage' ! -name 'CatCursor.AppImage' | head -n1 || true)"
-    if [[ -n "$downloaded" ]]; then
-      mv "$downloaded" "$APPIMAGE_DEST"
-    fi
-  else
-    echo "Usage: $0 /path/to/Cat_Cursor_2.0.0_amd64.AppImage" >&2
-    exit 1
-  fi
+  echo "Cat Cursor AppImage not found at $APPIMAGE_DEST." >&2
+  echo "Download the official Linux AppImage from https://www.catcursor.space/ and run:" >&2
+  echo "  $0 \"/path/to/Cat Cursor_2.0.0_amd64.AppImage\"" >&2
+  exit 1
 fi
 
 chmod +x "$APPIMAGE_DEST"

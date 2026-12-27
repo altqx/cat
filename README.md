@@ -23,17 +23,14 @@ This setup solves every gap on Hyprland:
 
 ## Install
 
-If you have the AppImage locally:
+1. Download the official Linux AppImage (`Cat Cursor_2.0.0_amd64.AppImage`) from [catcursor.space](https://www.catcursor.space/).
+2. Run the installer with the path to the AppImage:
 
 ```bash
 ./install.sh "/path/to/Cat Cursor_2.0.0_amd64.AppImage"
 ```
 
-Or pull the AppImage automatically from this repo's `v2.0.0` GitHub Release (requires `gh` authenticated):
-
-```bash
-./install.sh
-```
+If you already copied the AppImage to `~/Applications/CatCursor.AppImage`, you can run `./install.sh` with no arguments.
 
 ## Usage
 
@@ -41,3 +38,9 @@ Or pull the AppImage automatically from this repo's `v2.0.0` GitHub Release (req
 - **Stop & restore normal cursor**: `systemctl --user stop cat-cursor.service`
 - **Start again**: `systemctl --user start cat-cursor.service`
 - **Uninstall**: `./uninstall.sh`
+
+## License
+
+MIT — see [LICENSE](LICENSE).
+
+This repository is an unofficial Hyprland compatibility layer and does not include or redistribute the Cat Cursor application binary itself. Cat Cursor is © its respective authors at [catcursor.space](https://www.catcursor.space/).
